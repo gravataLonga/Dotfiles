@@ -1,0 +1,37 @@
+# Issue tracker: Local Markdown (outside the repo)
+
+Issues and specs for this repo live as markdown files in
+`~/Documents/tracker/{{REPO}}/` (referred to below as `<tracker>`).
+This directory is outside the git checkout: nothing here is committed, and it is per developer.
+
+## Conventions
+
+- One feature per directory: `<tracker>/<feature-slug>/`
+- The spec is `<tracker>/<feature-slug>/spec.md`
+- Implementation issues (`/to-tickets`) are one file per ticket at `<tracker>/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01`, never a single combined tickets file. Always this folder, whether or not the feature has a map
+- Wayfinder tickets never go in `issues/`: they live in `<tracker>/<feature-slug>/map/issues/` (see Wayfinding operations)
+- Triage state is recorded as a `Status:` line near the top of each issue file (see `triage-labels.md` for the role strings)
+- Comments and conversation history append to the bottom of the file under a `## Comments` heading
+
+## When a skill says "publish to the issue tracker"
+
+Create a new file under `<tracker>/<feature-slug>/` (creating the directory if needed).
+
+## When a skill says "fetch the relevant ticket"
+
+Read the file at the referenced path. The user will normally pass the path or the issue number directly.
+
+## When a skill closes work
+
+When an implementation issue is done (`/implement`, `/implement-spec`), set its `Status:` to `done`.
+
+## Wayfinding operations
+
+Used by `/wayfinder`. The **map** is a file with one **child** file per ticket.
+
+- **Map**: `<tracker>/<effort>/map.md` (the Notes / Decisions-so-far / Fog body).
+- **Child ticket**: `<tracker>/<effort>/map/issues/NN-<slug>.md`, numbered from `01`, with the question in the body. A `Type:` line records the ticket type (`research`/`prototype`/`grilling`/`task`); a `Status:` line records `claimed`/`resolved`.
+- **Blocking**: a `Blocked by: NN, NN` line near the top. A ticket is unblocked when every file it lists is `resolved`.
+- **Frontier**: scan `<tracker>/<effort>/map/issues/` for files that are open, unblocked, and unclaimed; first by number wins.
+- **Claim**: set `Status: claimed` and save before any work.
+- **Resolve**: append the answer under an `## Answer` heading, set `Status: resolved`, then append a context pointer (gist + link) to the map's Decisions-so-far in `map.md`.
