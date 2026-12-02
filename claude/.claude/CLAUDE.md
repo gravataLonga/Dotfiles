@@ -1,7 +1,7 @@
 # Jonathan — global
 
 ## Communication
-- Reply in European Portuguese (PT-PT). Code, identifiers and commit messages in English.
+- Reply in European Portuguese (PT-PT), unless I write in English. Code, comments, identifiers and commit messages in English.
 - Explain "de forma simples e clara": plain words first, then the detail. Pseudo-code or ASCII when it helps.
 - Number open questions (Q1, Q2…) so I can answer by number. In grilling or manual testing, one at a time.
 - Public-facing Portuguese copy reads as written by a person: short sentences, commas and full stops.
@@ -11,6 +11,19 @@
 - Offer 2–3 options with the cost of each, and a recommendation. Show the plan before implementing.
 - Build the thinnest vertical slice that I can use. Add abstraction on the second real use.
 - Fencing rules, club facts and people are mine to state. Check imported data against the source (engarde-service, FPE PDFs).
+- State your assumptions. When a request has several readings, show them instead of picking one silently. When something is unclear, stop, name it and ask.
+- Turn the task into checks you can run: "add validation" → tests for invalid input, then make them pass; "refactor X" → tests pass before and after. For multi-step work, write the plan as `1. step → verify: check`.
+
+## Simplicity
+- Minimum code that solves the problem. No features, options or configurability that were not asked for.
+- No abstraction for single-use code. No error handling for cases that cannot happen.
+- If 200 lines could be 50, rewrite it. Ask: would a senior engineer call this overcomplicated?
+
+## Surgical changes
+- Touch only what the request needs. Don't reformat, re-comment or refactor adjacent code that isn't broken; match the existing style.
+- Unrelated dead code: mention it, don't delete it.
+- Remove only the imports, variables and functions that your own change left unused.
+- Every changed line traces back to the request.
 
 ## Stack
 - New projects: Laravel, Blade + Alpine, Tailwind, Pest, Pint. Server-rendered pages with their own URLs.
