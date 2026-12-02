@@ -1,0 +1,33 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  # The repo is public: fail on any committed secret, in the whole history.
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Scripts must work on a fresh Mac: the stock /bin/bash 3.2 and a HOME without ~/Sites or ~/Code.
+  mac-scripts:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax under /bin/bash 3.2
+        run: |
+          for f in $(grep -rlE '^#!/usr/bin/env bash|^#!/bin/bash' bin claude); do
+            echo "bash -n $f"; /bin/bash -n "$f"
+          done
+      - name: mac-cleanup dry run on an empty HOME
+        run: |
+          home=$(mktemp -d)
+          HOME=$home /bin/bash bin/.local/bin/mac-cleanup --all </dev/null 2>&1 | tee out.txt
+          ! grep -E 'unbound variable|syntax error|command not found' out.txt
