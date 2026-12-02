@@ -19,6 +19,9 @@
 #   --jetbrains-config config and plugins of old JetBrains versions
 #   --gradle-modules   Gradle dependency jars (modules-2)
 #   --sim-devices      unavailable iOS simulators
+#   --agent-worktrees  clean agent worktrees in <repo>/.claude/worktrees
+#   --tmp              /tmp leftovers untouched for 7+ days (probe outputs, scratch)
+#   --docker           Docker build cache and dangling images
 #
 set -uo pipefail
 
@@ -29,7 +32,16 @@ TOTAL_BYTES=0
 SUDO_NEEDED=0
 MAX_LISTED=6
 
-OPTIONAL_GROUPS="ollama lmstudio comfyui android-images claude-vm bambu-beta jetbrains-config gradle-modules sim-devices"
+OPTIONAL_GROUPS="ollama lmstudio comfyui android-images claude-vm bambu-beta jetbrains-config gradle-modules sim-devices agent-worktrees tmp docker"
+
+# Where the git checkouts live. Xcode builds with -derivedDataPath and SwiftPM
+# leave their output inside them, and agents add worktrees under .claude/.
+PROJECT_ROOTS=()
+for root in "$HOME/Sites" "$HOME/Code"; do
+    [ -d "$root" ] && PROJECT_ROOTS[${#PROJECT_ROOTS[@]}]="$root"
+done
+
+TMP_MAX_AGE_DAYS=7
 
 # Comfy Desktop records where each install lives and where it keeps its weights.
 COMFY_CONFIG="$HOME/Library/Application Support/Comfy Desktop"
@@ -48,7 +60,11 @@ SAFE_PREFIXES=(
     "$HOME/.gradle"
     "$HOME/.Trash"
     "/Library/Developer/CoreSimulator"
+    "/private/tmp"
 )
+if [ ${#PROJECT_ROOTS[@]} -gt 0 ]; then
+    SAFE_PREFIXES=("${SAFE_PREFIXES[@]}" "${PROJECT_ROOTS[@]}")
+fi
 
 # The per-user temp container (/var/folders/xx/yyyy) holds the app code-signing
 # clones. Resolved here so the guard allows that one directory, not all of /var.
@@ -352,6 +368,42 @@ task_derived_data() {
 
     [ ${#children[@]} -gt 0 ] || return 0
     remove_paths "Xcode DerivedData, rebuilt on the next build" "${children[@]}"
+}
+
+# Build output inside the checkouts, worktrees included: DerivedData folders
+# from xcodebuild -derivedDataPath, and SwiftPM .build folders. Recognised by
+# their own markers, not by name, so a folder that merely is called build stays.
+task_repo_builds() {
+    [ ${#PROJECT_ROOTS[@]} -gt 0 ] || return 0
+
+    if app_running "Xcode" || app_running "xcodebuild" || app_running "swift-build"; then
+        warn "a build is running, build folders in the repos skipped (run again when it ends)"
+        return 0
+    fi
+
+    local -a derived=() spm=()
+    local d parent
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        case "$(basename "$d")" in
+            .build)
+                [ -f "$d/build.db" ] && spm[${#spm[@]}]="$d" ;;
+            ModuleCache.noindex)
+                parent=$(dirname "$d")
+                [ -f "$parent/info.plist" ] && [ -d "$parent/Build" ] \
+                    && derived[${#derived[@]}]="$parent" ;;
+        esac
+    done <<EOF
+$(find "${PROJECT_ROOTS[@]}" -maxdepth 8 \
+    \( -name node_modules -o -name vendor -o -name .git \) -prune \
+    -o -type d \( -name ModuleCache.noindex -o -name .build \) -print -prune 2>/dev/null)
+EOF
+
+    [ ${#derived[@]} -gt 0 ] \
+        && remove_paths "Xcode DerivedData inside repos, rebuilt on the next build" "${derived[@]}"
+    [ ${#spm[@]} -gt 0 ] \
+        && remove_paths "SwiftPM .build inside repos, rebuilt on the next build" "${spm[@]}"
+    return 0
 }
 
 task_jetbrains_caches() {
@@ -759,6 +811,153 @@ EOF
     return 0
 }
 
+# Agents leave a worktree behind whenever they made changes. Only the ones with
+# nothing to lose go: no uncommitted or untracked files, HEAD reachable from a
+# ref, and no lock held by a live process. The branch itself is kept.
+task_agent_worktrees() {
+    enabled agent-worktrees || return 0
+    [ ${#PROJECT_ROOTS[@]} -gt 0 ] || return 0
+
+    local -a removable=() labels=() kept=()
+    local dir wt lock pid size total=0 shown=0
+
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        for wt in "$dir"/*; do
+            [ -d "$wt" ] || continue
+            if [ ! -e "$wt/.git" ]; then
+                kept[${#kept[@]}]="$wt  (not a git worktree)"
+                continue
+            fi
+            if ! is_safe_path "$wt"; then
+                warn "refused, outside the allowed prefixes: $wt"
+                continue
+            fi
+
+            lock=$(git -C "$wt" worktree list --porcelain 2>/dev/null | awk -v w="$wt" '
+                $1 == "worktree" { cur = substr($0, 10) }
+                cur == w && $1 == "locked" { print "L " substr($0, 8); exit }')
+            if [ -n "$lock" ]; then
+                pid=$(printf '%s' "$lock" | sed -nE 's/.*pid ([0-9]+).*/\1/p')
+                if [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null; then
+                    kept[${#kept[@]}]="$wt  (locked)"
+                    continue
+                fi
+            fi
+
+            if [ -n "$(git -C "$wt" status --porcelain 2>&1 | head -1)" ]; then
+                kept[${#kept[@]}]="$wt  (uncommitted changes)"
+                continue
+            fi
+            if [ -z "$(git -C "$wt" for-each-ref --contains HEAD --count=1 2>/dev/null)" ]; then
+                kept[${#kept[@]}]="$wt  (commits on no branch)"
+                continue
+            fi
+
+            size=$(bytes_of "$wt")
+            total=$(( total + size ))
+            removable[${#removable[@]}]="$wt"
+            labels[${#labels[@]}]=$(printf '%8s  ~/%s' "$(human "$size")" "${wt#"$HOME"/}")
+        done
+    done <<EOF
+$(find "${PROJECT_ROOTS[@]}" -maxdepth 4 \( -name node_modules -o -name vendor -o -name .git \) -prune \
+    -o -type d -path '*/.claude/worktrees' -print -prune 2>/dev/null)
+EOF
+
+    if [ ${#kept[@]} -gt 0 ]; then
+        note "kept ${#kept[@]} agent worktree(s):"
+        for wt in "${kept[@]}"; do
+            [ "$shown" -lt "$MAX_LISTED" ] || break
+            note "  ${wt#"$HOME"/}"
+            shown=$(( shown + 1 ))
+        done
+        [ ${#kept[@]} -gt "$MAX_LISTED" ] && note "  ... and $(( ${#kept[@]} - MAX_LISTED )) more"
+    fi
+
+    [ ${#removable[@]} -gt 0 ] || return 0
+
+    report "Clean agent worktrees (${#removable[@]}), their branches are kept" "$total"
+    for wt in "${labels[@]}"; do note "$wt"; done
+
+    [ "$APPLY" -eq 1 ] || return 0
+    local main
+    for wt in "${removable[@]}"; do
+        # Run from the main checkout: a worktree cannot remove itself.
+        # --path-format needs git 2.31+; without it main would be "." (the cwd).
+        main=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+            && [ -d "$main" ] && main=$(dirname "$main") \
+            || { warn "could not find the main checkout (git 2.31+ needed), kept: $wt"; continue; }
+        # A lock left by a dead process would block the removal.
+        git -C "$main" worktree unlock "$wt" >/dev/null 2>&1
+        git -C "$main" worktree remove "$wt" >/dev/null 2>&1 \
+            || warn "git worktree remove failed, kept: $wt"
+    done
+    return 0
+}
+
+# Probes and scratch scripts write to /tmp, which macOS only empties on reboot.
+# A top-level entry goes when nothing in it changed for TMP_MAX_AGE_DAYS days and
+# it holds no socket (tmux and VPN clients keep theirs there).
+task_tmp() {
+    enabled tmp || return 0
+
+    local -a stale=()
+    local e
+    for e in /private/tmp/*; do
+        [ -e "$e" ] || continue
+        [ -O "$e" ] || continue
+        if [ -S "$e" ] || [ -p "$e" ]; then continue; fi
+        case "$(basename "$e")" in claude-*) continue ;; esac
+        [ -n "$(find "$e" \( -mtime "-$TMP_MAX_AGE_DAYS" -o -type s \) -print -quit 2>/dev/null)" ] \
+            && continue
+        stale[${#stale[@]}]="$e"
+    done
+
+    [ ${#stale[@]} -gt 0 ] || return 0
+    remove_paths "/tmp leftovers untouched for ${TMP_MAX_AGE_DAYS}+ days" "${stale[@]}"
+}
+
+# Runs a command and gives up after <secs>. A Docker daemon starved of disk
+# hangs instead of failing, which would stall the whole run.
+with_timeout() {
+    local secs="$1"; shift
+    "$@" &
+    local pid=$!
+    ( sleep "$secs"; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+    local watcher=$!
+    wait "$pid"
+    local rc=$?
+    kill "$watcher" 2>/dev/null
+    return $rc
+}
+
+task_docker() {
+    enabled docker || return 0
+    command -v docker >/dev/null 2>&1 || return 0
+
+    local df line
+    if ! df=$(with_timeout 15 docker system df \
+            --format '{{.Type}}: {{.Reclaimable}} reclaimable of {{.Size}}' 2>/dev/null); then
+        warn "Docker is not running or not answering, skipped (start it, or free some space first)"
+        return 0
+    fi
+
+    # Docker.raw is a sparse disk image: du cannot say what pruning gives back.
+    # Left out of the total; the free-space line at the end shows the real gain.
+    printf '  %8s  %s\n' "" "Docker build cache and dangling images (volumes are kept)"
+    while IFS= read -r line; do
+        [ -n "$line" ] && note "$line"
+    done <<EOF
+$df
+EOF
+    note "\$ docker builder prune -f && docker image prune -f"
+
+    [ "$APPLY" -eq 1 ] || return 0
+    docker builder prune -f >/dev/null 2>&1 || warn "failed: docker builder prune -f"
+    docker image prune -f >/dev/null 2>&1 || warn "failed: docker image prune -f"
+    return 0
+}
+
 # --------------------------------------------------------------------- start
 
 usage() {
@@ -772,13 +971,16 @@ while [ $# -gt 0 ]; do
         --apply) APPLY=1 ;;
         -y|--yes) ASSUME_YES=1 ;;
         --all) ENABLED="$OPTIONAL_GROUPS" ;;
-        --ollama|--lmstudio|--comfyui|--android-images|--claude-vm|--bambu-beta|--jetbrains-config|--gradle-modules|--sim-devices)
+        --ollama|--lmstudio|--comfyui|--android-images|--claude-vm|--bambu-beta|--jetbrains-config|--gradle-modules|--sim-devices|--agent-worktrees|--tmp|--docker)
             ENABLED="$ENABLED ${1#--}" ;;
         -h|--help) usage ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
     shift
 done
+
+# The bin package is stowed on every machine; the paths and tools here are macOS only.
+[ "$(uname -s)" = Darwin ] || die "mac-cleanup only runs on macOS"
 
 free_before=$(df -k / | awk 'NR == 2 { print $4 * 1024 }')
 
@@ -804,6 +1006,7 @@ task_fusion
 task_sim_runtimes
 task_sim_dyld_cache
 task_derived_data
+task_repo_builds
 task_jetbrains_caches
 task_gradle
 task_dev_caches
@@ -822,6 +1025,9 @@ if [ -n "$ENABLED" ]; then
     task_jetbrains_config
     task_gradle_modules
     task_sim_devices
+    task_agent_worktrees
+    task_tmp
+    task_docker
 fi
 
 section "Total"
